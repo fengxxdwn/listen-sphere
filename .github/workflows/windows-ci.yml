@@ -61,3 +61,16 @@ jobs:
           path: TestResults/R10/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Build Windows Debug controller package
+        if: github.ref == 'refs/heads/main'
+        run: dotnet publish apps/ListenSphere.Controller/ListenSphere.Controller.csproj -c Debug -r win-x64 --self-contained true -o artifacts/ci/windows-controller-debug
+
+      - name: Upload Windows Debug controller package
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-controller-debug-win-x64
+          path: artifacts/ci/windows-controller-debug/
+          if-no-files-found: error
+          retention-days: 14

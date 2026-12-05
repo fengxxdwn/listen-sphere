@@ -36,24 +36,29 @@ class AndroidBluetoothDiscovery(private val context: Context) {
             mutableStatus.value = "需要“附近的设备”权限才能读取已配对电脑。"
             return
         }
-        if (!adapter.isEnabled) {
+        try {
+            if (!adapter.isEnabled) {
+                mutablePeers.value = emptyList()
+                mutableStatus.value = "手机蓝牙已关闭，请在系统设置中开启后刷新。"
+                return
+            }
+            mutablePeers.value = adapter.bondedDevices
+                .map { device ->
+                    BluetoothPeer(
+                        address = device.address,
+                        displayName = device.name?.takeIf(String::isNotBlank) ?: "未命名蓝牙设备",
+                    )
+                }
+                .sortedBy { it.displayName.lowercase() }
+        } catch (_: SecurityException) {
             mutablePeers.value = emptyList()
-            mutableStatus.value = "请先开启手机蓝牙。"
+            mutableStatus.value = "附近的设备权限不可用，请授权后刷新。"
             return
         }
-
-        mutablePeers.value = adapter.bondedDevices
-            .map { device ->
-                BluetoothPeer(
-                    address = device.address,
-                    displayName = device.name?.takeIf(String::isNotBlank) ?: "未命名蓝牙设备",
-                )
-            }
-            .sortedBy { it.displayName.lowercase() }
         mutableStatus.value = if (mutablePeers.value.isEmpty()) {
             "未找到已配对设备，请先在系统蓝牙设置中与电脑配对。"
         } else {
-            "选择已配对电脑，然后测试 ListenSphere RFCOMM 服务。"
+            "蓝牙已开启 · ${mutablePeers.value.size} 台已配对设备"
         }
     }
 }

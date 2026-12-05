@@ -182,6 +182,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 TransportMode.BLUETOOTH -> {
+                    if (viewModel.bluetoothProbeRunning.value) return@launch
                     pendingBluetoothPeer = viewModel.selectedBluetoothPeer() ?: return@launch
                     pendingEndpoint = null
                 }

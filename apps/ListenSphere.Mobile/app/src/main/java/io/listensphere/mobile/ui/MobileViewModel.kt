@@ -25,6 +25,7 @@ import io.listensphere.mobile.core.usb.UsbAccessoryState
 import io.listensphere.mobile.service.AudioStreamingService
 import java.net.InetAddress
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
@@ -236,16 +237,30 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     suspend fun probeSelectedBluetooth() {
-        val peer = bluetoothPeers.value.firstOrNull {
+        if (bluetoothProbeRunning.value) return
+        val stream = streamStatus.value
+        if (stream.transportMode == TransportMode.BLUETOOTH &&
+            stream.phase in listOf(StreamPhase.CONNECTING, StreamPhase.PAIRING_REQUIRED, StreamPhase.STREAMING)
+        ) {
+            bluetoothProbeStatus.value = "请先停止蓝牙传输，再测试连接。"
+            return
+        }
+        refreshBluetoothPeers()
+        val peer = connections.bluetoothPeers.value.firstOrNull {
             it.stableKey == selectedBluetoothKey.value
         } ?: run {
-            bluetoothProbeStatus.value = "请先选择一台已配对电脑。"
+            bluetoothProbeStatus.value = if (connections.bluetoothPeers.value.isEmpty()) {
+                connections.bluetoothStatus.value
+            } else {
+                "请先选择一台已配对电脑。"
+            }
             return
         }
         bluetoothProbeRunning.value = true
         bluetoothProbeStatus.value = "正在连接 ${peer.displayName} 的 ListenSphere 服务…"
         try {
             val result = connections.probe(peer)
+            if (selectedBluetoothKey.value != peer.stableKey) return
             result.controllerId?.let { controllerId ->
                 mutableBluetoothControllerIds.value =
                     mutableBluetoothControllerIds.value + (peer.stableKey to controllerId)
@@ -267,10 +282,18 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                     ?: BluetoothChannelMode.MONO
             }
             bluetoothProbeStatus.value =
-                "能力检测完成：${result.controllerName} · 可选择 ${bluetoothCodecChoices.value.count { it.enabled }} 种编码"
+                "RFCOMM 握手成功 · ${result.elapsedMilliseconds} ms · ${result.controllerName} · " +
+                    "${bluetoothCodecChoices.value.count { it.enabled }} 种可用编码"
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Exception) {
+            if (selectedBluetoothKey.value != peer.stableKey) return
             val presentation = describeConnectionError(TransportMode.BLUETOOTH, error)
-            bluetoothProbeStatus.value = "${presentation.title}：${presentation.detail}"
+            bluetoothProbeStatus.value = if (error is java.io.IOException) {
+                error.message ?: presentation.detail
+            } else {
+                "${presentation.title}：${presentation.detail}"
+            }
         } finally {
             bluetoothProbeRunning.value = false
         }

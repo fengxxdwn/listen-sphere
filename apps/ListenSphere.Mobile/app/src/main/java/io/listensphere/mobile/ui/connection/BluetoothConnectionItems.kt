@@ -48,11 +48,6 @@ internal fun LazyListScope.bluetoothConnectionItems(
         item {
             QuietCard {
                 Text("尚未发现已配对电脑", fontWeight = FontWeight.SemiBold)
-                Text(
-                    bluetoothDiscoveryStatus,
-                    color = ListenSphereSecondary,
-                    fontSize = 13.sp,
-                )
                 Button(
                     onClick = onBluetoothProbe,
                     modifier = Modifier.fillMaxWidth(),
@@ -77,6 +72,8 @@ internal fun LazyListScope.bluetoothConnectionItems(
     }
     item {
         QuietCard {
+            Text("手机蓝牙环境", fontWeight = FontWeight.Bold)
+            Text(bluetoothDiscoveryStatus, color = ListenSphereSecondary, fontSize = 13.sp)
             Text("蓝牙连接检查", fontWeight = FontWeight.Bold)
             Text(
                 bluetoothProbeStatus,

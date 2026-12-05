@@ -87,10 +87,11 @@ internal sealed class TransportCoordinator : IAsyncDisposable
 
             await runtime.StartControlServerAsync(cancellationToken).ConfigureAwait(false);
             RestartDiscoveryPublisher();
-            await EnsureBluetoothListeningAsync(cancellationToken).ConfigureAwait(false);
+            bool bluetoothListening = await EnsureBluetoothListeningAsync(cancellationToken)
+                .ConfigureAwait(false);
             await runtime.StartUsbAsync(cancellationToken).ConfigureAwait(false);
             Update(current => current with { UsbStatus = "正在等待原生 USB 设备" });
-            bluetoothRecoveryLoop = RecoverBluetoothAvailabilityAsync(lifetime.Token);
+            bluetoothRecoveryLoop = RecoverBluetoothAvailabilityAsync(bluetoothListening, lifetime.Token);
             initialized = true;
         }
         finally
@@ -181,15 +182,17 @@ internal sealed class TransportCoordinator : IAsyncDisposable
         });
     }
 
-    private async Task RecoverBluetoothAvailabilityAsync(CancellationToken cancellationToken)
+    private async Task RecoverBluetoothAvailabilityAsync(
+        bool listening,
+        CancellationToken cancellationToken)
     {
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                await EnsureBluetoothListeningAsync(cancellationToken).ConfigureAwait(false);
-                await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken)
+                await Task.Delay(TimeSpan.FromSeconds(listening ? 3 : 15), cancellationToken)
                     .ConfigureAwait(false);
+                listening = await EnsureBluetoothListeningAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -197,15 +200,17 @@ internal sealed class TransportCoordinator : IAsyncDisposable
         }
     }
 
-    private async Task EnsureBluetoothListeningAsync(CancellationToken cancellationToken)
+    private async Task<bool> EnsureBluetoothListeningAsync(CancellationToken cancellationToken)
     {
         try
         {
             await runtime.StartBluetoothAsync(cancellationToken).ConfigureAwait(false);
             ReportBluetoothStatus("RFCOMM 音频服务已开启");
+            return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            return false;
         }
         catch (Exception exception)
         {
@@ -219,6 +224,7 @@ internal sealed class TransportCoordinator : IAsyncDisposable
             {
                 Log.Warning(exception, "Bluetooth unavailable; automatic retry is active");
             }
+            return false;
         }
     }
 
