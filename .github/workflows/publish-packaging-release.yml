@@ -69,8 +69,12 @@ jobs:
           gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name windows-controller-portable --dir staging/controller
           gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name windows-sender-portable --dir staging/sender
           gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name windows-installer --dir staging/installer
+          gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name android-debug-apk --dir staging/android
+          if grep -Fq "  ListenSphere-Mobile-$VERSION.apk" staging/checksums/SHA256SUMS.txt; then
+            gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name android-release-apk --dir staging/android
+          fi
 
-      - name: Verify and upload Windows assets
+      - name: Verify and upload release assets
         shell: bash
         run: |
           set -euo pipefail
@@ -81,20 +85,25 @@ jobs:
           cp "staging/controller/$controller" "staging/release/$controller"
           cp "staging/sender/$sender" "staging/release/$sender"
           cp "staging/installer/$installer" "staging/release/$installer"
-          grep -E '  ListenSphere-(Controller|Sender|Setup)-' staging/checksums/SHA256SUMS.txt | tr -d '\r' > staging/release/SHA256SUMS.txt
+          debug_apk="ListenSphere-Mobile-debug-$VERSION.apk"
+          signed_apk="ListenSphere-Mobile-$VERSION.apk"
+          files=("$controller" "$sender" "$installer" "$debug_apk")
+          cp "staging/android/$debug_apk" staging/release/
+          if [[ -f "staging/android/$signed_apk" ]]; then
+            cp "staging/android/$signed_apk" staging/release/
+            files+=("$signed_apk")
+          fi
+          for file in "${files[@]}"; do
+            awk -v file="$file" '{sub(/\r$/, "")} $2 == file {print $1 "  " $2}' staging/checksums/SHA256SUMS.txt
+          done > staging/release/SHA256SUMS.txt
 
           cd staging/release
-          [[ "$(wc -l < SHA256SUMS.txt)" -eq 3 ]] || { echo 'Unexpected Windows checksum entry count.' >&2; exit 1; }
+          [[ "$(wc -l < SHA256SUMS.txt)" -eq "${#files[@]}" ]] || { echo 'Unexpected checksum entry count.' >&2; exit 1; }
           sha256sum --check SHA256SUMS.txt
 
           release_assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)
-          checksum_digest=$(sha256sum SHA256SUMS.txt | cut -d ' ' -f 1)
-          existing_checksum=$(jq -r '.assets[] | select(.name == "SHA256SUMS.txt") | .digest' <<< "$release_assets")
-          [[ "$existing_checksum" == "sha256:$checksum_digest" ]] || {
-            echo 'Draft release checksum file differs from the verified Windows manifest.' >&2; exit 1;
-          }
-
-          for file in "$controller" "$sender" "$installer"; do
+          files+=("SHA256SUMS.txt")
+          for file in "${files[@]}"; do
             digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
             existing=$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest' <<< "$release_assets")
             if [[ -n "$existing" ]]; then
@@ -107,7 +116,7 @@ jobs:
           done
 
           release_assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)
-          for file in "$controller" "$sender" "$installer"; do
+          for file in "${files[@]}"; do
             digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
             uploaded=$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest' <<< "$release_assets")
             [[ "$uploaded" == "$digest" ]] || { echo "Uploaded asset verification failed: $file" >&2; exit 1; }
