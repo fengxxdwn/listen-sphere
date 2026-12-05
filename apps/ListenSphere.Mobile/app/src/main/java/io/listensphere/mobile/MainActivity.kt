@@ -17,7 +17,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import io.listensphere.mobile.core.model.CaptureKind
 import io.listensphere.mobile.core.model.ControllerEndpoint
@@ -29,6 +32,7 @@ import io.listensphere.mobile.core.usb.AndroidUsbAccessoryManager
 import io.listensphere.mobile.service.AudioStreamingService
 import io.listensphere.mobile.ui.ListenSphereScreen
 import io.listensphere.mobile.ui.MobileViewModel
+import io.listensphere.mobile.ui.MobileUpdateViewModel
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -37,6 +41,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val viewModel by viewModels<MobileViewModel>()
+    private val updates by viewModels<MobileUpdateViewModel>()
     private val usbAccessoryManager by lazy { AndroidUsbAccessoryManager(this) }
     private var pendingEndpoint: ControllerEndpoint? = null
     private var pendingBluetoothPeer: BluetoothPeer? = null
@@ -105,6 +110,7 @@ class MainActivity : ComponentActivity() {
         )
         viewModel.refreshUsbAccessoryState()
         setContent {
+            val updateState by updates.state.collectAsState()
             ListenSphereScreen(
                 viewModel = viewModel,
                 onStart = ::requestStart,
@@ -114,7 +120,33 @@ class MainActivity : ComponentActivity() {
                 onBluetoothProbe = ::requestBluetoothProbe,
                 onOpenAppSettings = ::openAppSettings,
                 onOpenBatterySettings = ::openBatterySettings,
+                updateState = updateState,
+                onCheckUpdate = updates::check,
+                onDownloadUpdate = updates::download,
+                onInstallUpdate = ::installUpdate,
             )
+        }
+    }
+
+    private fun installUpdate() {
+        val file = updates.state.value.file ?: return
+        if (!file.isFile) {
+            updates.download()
+            return
+        }
+        try {
+            if (!packageManager.canRequestPackageInstalls()) {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                updates.report("请允许聆界安装应用，再返回点「安装更新」。")
+                return
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.updates", file)
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (error: Exception) {
+            updates.report("无法打开系统安装界面：${error.message}")
         }
     }
 

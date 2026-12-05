@@ -21,6 +21,12 @@ public sealed class GitHubUpdateService
     private static readonly HttpClient Client = CreateClient();
     private const string ReleasesUrl =
         "https://api.github.com/repos/fengxxdwn/listen-sphere/releases?per_page=20";
+    private static readonly Uri MirrorBase =
+        new("http://8.137.86.44/listensphere/releases/");
+    private static readonly HttpClient MirrorClient = new(new HttpClientHandler
+    {
+        AllowAutoRedirect = false
+    });
     private static readonly Regex VersionPattern = new(
         @"^v?(\d+)\.(\d+)\.(\d+)(?:-(beta|rc)\.(\d+))?$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -103,21 +109,54 @@ public sealed class GitHubUpdateService
             "ListenSphere", "Controller", "Updates", update.Version);
         Directory.CreateDirectory(directory);
         string destination = Path.Combine(directory, update.FileName);
+        return await DownloadWithFallbackAsync(MirrorClient, Client, update, destination, progress,
+            cancellationToken);
+    }
+
+    internal static async Task<string> DownloadWithFallbackAsync(
+        HttpClient mirrorClient, HttpClient gitHubClient, AvailableUpdate update, string destination,
+        IProgress<int> progress, CancellationToken cancellationToken)
+    {
         if (File.Exists(destination) && await VerifyAsync(destination, update, cancellationToken))
         {
             progress.Report(100);
             return destination;
         }
 
-        string temporary = Path.Combine(directory, $"{Guid.NewGuid():N}.download");
+        Uri mirror = new(MirrorBase, $"v{update.Version}/{update.FileName}");
+        using var mirrorDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        mirrorDeadline.CancelAfter(TimeSpan.FromMinutes(10));
         try
         {
-            using HttpResponseMessage response = await Client.GetAsync(
-                update.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            return await DownloadFromAsync(mirrorClient, mirror, destination, update, progress,
+                mirrorDeadline.Token, mirror: true);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
+            exception is HttpRequestException or IOException or InvalidDataException or OperationCanceledException)
+        {
+            progress.Report(0);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return await DownloadFromAsync(gitHubClient, update.DownloadUrl, destination, update, progress,
+            cancellationToken, mirror: false);
+    }
+
+    private static async Task<string> DownloadFromAsync(
+        HttpClient client, Uri url, string destination, AvailableUpdate update,
+        IProgress<int> progress, CancellationToken cancellationToken, bool mirror)
+    {
+        string temporary = $"{destination}.{Guid.NewGuid():N}.download";
+        try
+        {
+            using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (mirror) readDeadline.CancelAfter(TimeSpan.FromSeconds(10));
+            using HttpResponseMessage response = await client.GetAsync(
+                url, HttpCompletionOption.ResponseHeadersRead, readDeadline.Token);
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength is long length && length != update.Size)
             {
-                throw new InvalidDataException("GitHub 更新包大小与发布信息不一致。");
+                throw new InvalidDataException("更新包大小与 GitHub 发布信息不一致。");
             }
 
             await using Stream source = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -127,8 +166,11 @@ public sealed class GitHubUpdateService
                 byte[] buffer = new byte[81920];
                 long downloaded = 0;
                 int count;
-                while ((count = await source.ReadAsync(buffer, cancellationToken)) > 0)
+                while (true)
                 {
+                    if (mirror) readDeadline.CancelAfter(TimeSpan.FromSeconds(15));
+                    count = await source.ReadAsync(buffer, readDeadline.Token);
+                    if (count == 0) break;
                     await target.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
                     downloaded += count;
                     if (downloaded > update.Size)

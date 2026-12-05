@@ -1,4 +1,7 @@
 using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
 using ListenSphere.Configuration;
 using ListenSphere.Controller.Presentation;
 using ListenSphere.Controller.Services;
@@ -17,6 +20,50 @@ public sealed class R4ControllerTests
         string candidate, string installed, int expectedSign)
     {
         Assert.Equal(expectedSign, Math.Sign(GitHubUpdateService.CompareVersions(candidate, installed)));
+    }
+
+    [Theory]
+    [InlineData(200, true, false)]
+    [InlineData(404, false, true)]
+    [InlineData(200, false, true)]
+    public async Task GitHubUpdateService_UsesMirrorOnlyWithValidContents(
+        int mirrorStatus, bool mirrorMatches, bool expectFallback)
+    {
+        byte[] payload = [1, 2, 3];
+        const string fileName = "ListenSphere-Setup-0.7.0-beta.2-win-x64.exe";
+        var update = new AvailableUpdate("0.7.0-beta.2", string.Empty,
+            new Uri($"https://github.com/fengxxdwn/listen-sphere/releases/download/v0.7.0-beta.2/{fileName}"),
+            fileName, payload.Length, Convert.ToHexStringLower(SHA256.HashData(payload)));
+        var mirror = new UpdateResponse((HttpStatusCode)mirrorStatus, mirrorMatches ? payload : [9, 8, 7]);
+        var github = new UpdateResponse(HttpStatusCode.OK, payload);
+        using var mirrorClient = new HttpClient(mirror);
+        using var githubClient = new HttpClient(github);
+        string destination = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.exe");
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            await GitHubUpdateService.DownloadWithFallbackAsync(mirrorClient, githubClient, update,
+                destination, new Progress<int>(), token);
+            Assert.Equal(payload, await File.ReadAllBytesAsync(destination, token));
+            Assert.Equal(new Uri($"http://8.137.86.44/listensphere/releases/v0.7.0-beta.2/{fileName}"), mirror.RequestUri);
+            Assert.Equal(expectFallback ? update.DownloadUrl : null, github.RequestUri);
+        }
+        finally
+        {
+            File.Delete(destination);
+        }
+    }
+
+    private sealed class UpdateResponse(HttpStatusCode status, byte[] contents) : HttpMessageHandler
+    {
+        public Uri? RequestUri { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestUri = request.RequestUri;
+            return Task.FromResult(new HttpResponseMessage(status) { Content = new ByteArrayContent(contents) });
+        }
     }
 
     [Fact]

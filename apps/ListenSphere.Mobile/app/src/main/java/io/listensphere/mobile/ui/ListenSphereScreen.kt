@@ -34,13 +34,17 @@ import io.listensphere.mobile.core.model.TransportMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ListenSphereScreen(
+internal fun ListenSphereScreen(
     viewModel: MobileViewModel,
     onStart: (CaptureKind, String?) -> Unit,
     onStop: () -> Unit,
     onBluetoothProbe: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    updateState: MobileUpdateState,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
 ) {
     val controllers by viewModel.controllers.collectAsState()
     val selectedKey by viewModel.selectedKey.collectAsState()
@@ -185,6 +189,26 @@ fun ListenSphereScreen(
                         )
                         Spacer(Modifier.size(8.dp))
                         Text(if (streaming) "停止发送" else "开始发送", fontWeight = FontWeight.Bold)
+                    }
+                }
+                item {
+                    QuietCard {
+                        Text("软件更新", fontWeight = FontWeight.Bold)
+                        Text(updateState.status, color = ListenSphereSecondary, fontSize = 13.sp)
+                        val updateEnabled = !updateState.busy && !streaming &&
+                            streamStatus.phase != StreamPhase.PAIRING_REQUIRED
+                        Button(onClick = onCheckUpdate, enabled = updateEnabled) {
+                            Text("检查更新")
+                        }
+                        if (updateState.file != null) {
+                            Button(onClick = onInstallUpdate, enabled = updateEnabled) {
+                                Text("安装更新")
+                            }
+                        } else if (updateState.available != null) {
+                            Button(onClick = onDownloadUpdate, enabled = updateEnabled) {
+                                Text("下载更新")
+                            }
+                        }
                     }
                 }
                 item { Spacer(Modifier.height(20.dp)) }
