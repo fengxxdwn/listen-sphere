@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
-using System.Threading.Channels;
 using Google.Protobuf;
 using InTheHand.Net.Sockets;
 using ListenSphere.Device;
@@ -50,7 +49,10 @@ public sealed record BluetoothAudioSessionStatistics(
     long QueueDrops,
     long DecodeFailures,
     int QueueDepth,
-    double EstimatedJitterMilliseconds);
+    double EstimatedJitterMilliseconds,
+    double LastArrivalIntervalMilliseconds = 0,
+    double MaximumArrivalIntervalMilliseconds = 0,
+    long LateArrivals = 0);
 
 public sealed class BluetoothTimestampQualityTracker(
     int expectedFrameSamples,
@@ -64,6 +66,9 @@ public sealed class BluetoothTimestampQualityTracker(
 
     public long TimestampGaps => timestampGaps;
     public double EstimatedJitterMilliseconds => estimatedJitterMilliseconds;
+    public double LastArrivalIntervalMilliseconds { get; private set; }
+    public double MaximumArrivalIntervalMilliseconds { get; private set; }
+    public long LateArrivals { get; private set; }
 
     public void Observe(ulong timestamp, long arrivalTimestamp)
     {
@@ -85,6 +90,9 @@ public sealed class BluetoothTimestampQualityTracker(
 
             double arrivalMilliseconds =
                 (arrivalTimestamp - previousArrival) * 1000d / Stopwatch.Frequency;
+            LastArrivalIntervalMilliseconds = arrivalMilliseconds;
+            MaximumArrivalIntervalMilliseconds = Math.Max(MaximumArrivalIntervalMilliseconds, arrivalMilliseconds);
+            if (arrivalMilliseconds > expectedFrameSamples * 1000d / sampleRate + 20d) LateArrivals++;
             double sourceMilliseconds = sourceDelta * 1000d / sampleRate;
             double deviation = Math.Abs(arrivalMilliseconds - sourceMilliseconds);
             estimatedJitterMilliseconds +=
@@ -101,6 +109,7 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
     public static readonly Guid ServiceId = new("d8409f76-1c4f-4d6c-a34b-77d80e71f12a");
     public const int FrameSamples = 480;
     public const int AacFrameSamples = 1024;
+    public const int AudioQueueCapacityPerSession = 6;
     public const int PcmBytesPerChannel = FrameSamples * sizeof(short);
     public const int AdpcmBytesPerFrame = ImaAdpcmCodec.EncodedBytesPerFrame;
     public const uint SupportedCodecMask = (1u << 0) | (1u << 1) | (1u << 2);
@@ -116,13 +125,7 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
     private readonly ConcurrentDictionary<Guid, BluetoothSessionMonitor> sessionMonitors = new();
     private readonly ConcurrentDictionary<long, Task> handlers = new();
     private readonly SemaphoreSlim startGate = new(1, 1);
-    private readonly Channel<BluetoothPcm16Frame> audioFrames = Channel.CreateBounded<BluetoothPcm16Frame>(
-        new BoundedChannelOptions(64)
-        {
-            SingleReader = false,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.Wait
-        });
+    private readonly BluetoothAudioFrameQueue audioFrames = new(AudioQueueCapacityPerSession);
     private BluetoothListener? listener;
     private Task? acceptLoop;
     private long handlerId;
@@ -147,20 +150,8 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
     public IReadOnlyList<BluetoothAudioSessionStatistics> SessionStatistics =>
         sessionMonitors.Values.Select(monitor => monitor.GetStatistics()).ToArray();
 
-    public async IAsyncEnumerable<BluetoothPcm16Frame> ReadAudioFramesAsync(
-        [System.Runtime.CompilerServices.EnumeratorCancellation]
-        CancellationToken cancellationToken = default)
-    {
-        await foreach (BluetoothPcm16Frame frame in
-            audioFrames.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-        {
-            if (sessionMonitors.TryGetValue(frame.SessionId, out BluetoothSessionMonitor? monitor))
-            {
-                monitor.RecordDequeued();
-            }
-            yield return frame;
-        }
-    }
+    public IAsyncEnumerable<BluetoothPcm16Frame> ReadAudioFramesAsync(
+        CancellationToken cancellationToken = default) => audioFrames.ReadAllAsync(cancellationToken);
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -443,11 +434,12 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
                 return registeredConnection;
             });
             sessionId = Guid.NewGuid();
-            sessionMonitors[sessionId] = new BluetoothSessionMonitor(
+            var monitor = new BluetoothSessionMonitor(
                 sessionId,
                 selectedCodec,
                 selectedChannels,
                 FrameSamplesFor(selectedCodec));
+            sessionMonitors[sessionId] = monitor;
             await SendStartStreamAsync(
                     stream, sessionId, selectedCodec, selectedChannels, cancellationToken)
                 .ConfigureAwait(false);
@@ -459,12 +451,17 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
 
                 await ReceiveAudioAsync(
                         stream, remoteDevice.DeviceId, sessionId,
-                        selectedCodec, selectedChannels, cancellationToken)
+                        selectedCodec, selectedChannels, monitor, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
         finally
         {
+            if (sessionId != Guid.Empty)
+            {
+                audioFrames.RemoveSession(sessionId);
+                sessionMonitors.TryRemove(sessionId, out _);
+            }
             if (remoteDevice is not null)
             {
                 if (registeredConnection is not null)
@@ -477,10 +474,6 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
                     remoteDevice, DeviceConnectionState.Offline,
                     "蓝牙音频连接已断开。", DateTimeOffset.UtcNow, sessionId,
                     sourceName, sourceKind));
-            }
-            if (sessionId != Guid.Empty)
-            {
-                sessionMonitors.TryRemove(sessionId, out _);
             }
         }
     }
@@ -602,6 +595,7 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
         Guid sessionId,
         AudioCodec codec,
         int channelCount,
+        BluetoothSessionMonitor monitor,
         CancellationToken cancellationToken)
     {
         byte[] header = new byte[16];
@@ -613,7 +607,7 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
             : null;
         var aacPcm = new List<byte>(AacFrameSamples * channelCount * sizeof(short) * 2);
         ulong outputTimestamp = 0;
-        bool hasOutputTimestamp = false;
+        ulong? previousAacTimestamp = null;
         while (!cancellationToken.IsCancellationRequested)
         {
             await stream.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
@@ -627,17 +621,21 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
             }
 
             ulong timestamp = BinaryPrimitives.ReadUInt64BigEndian(header.AsSpan(8));
-            BluetoothSessionMonitor monitor = sessionMonitors[sessionId];
-            monitor.RecordEncodedFrame(timestamp);
             byte[] encoded = new byte[payloadLength];
             await stream.ReadExactlyAsync(encoded, cancellationToken).ConfigureAwait(false);
+            monitor.RecordEncodedFrame(timestamp);
             if (codec == AudioCodec.AacLc)
             {
-                if (!hasOutputTimestamp)
+                if (previousAacTimestamp is not ulong previous)
                 {
                     outputTimestamp = timestamp;
-                    hasOutputTimestamp = true;
                 }
+                else if (timestamp > previous && timestamp - previous > AacFrameSamples)
+                {
+                    // Keep the sample clock moving across frames discarded by the sender.
+                    outputTimestamp += timestamp - previous - AacFrameSamples;
+                }
+                previousAacTimestamp = timestamp;
                 try
                 {
                     aacPcm.AddRange(aacDecoder!.Decode(encoded));
@@ -653,7 +651,7 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
                     byte[] outputFrame = aacPcm.GetRange(0, outputFrameBytes).ToArray();
                     aacPcm.RemoveRange(0, outputFrameBytes);
                     PublishAudioFrame(new BluetoothPcm16Frame(
-                        deviceId, sessionId, outputTimestamp, codec, channelCount, outputFrame));
+                        deviceId, sessionId, outputTimestamp, codec, channelCount, outputFrame), monitor);
                     outputTimestamp += FrameSamples;
                 }
                 continue;
@@ -681,37 +679,14 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
                 }
             }
             PublishAudioFrame(new BluetoothPcm16Frame(
-                deviceId, sessionId, timestamp, codec, channelCount, pcm));
+                deviceId, sessionId, timestamp, codec, channelCount, pcm), monitor);
         }
     }
 
-    private void PublishAudioFrame(BluetoothPcm16Frame frame)
+    private void PublishAudioFrame(BluetoothPcm16Frame frame, BluetoothSessionMonitor monitor)
     {
-        if (!sessionMonitors.TryGetValue(frame.SessionId, out BluetoothSessionMonitor? monitor))
-        {
-            return;
-        }
-
         monitor.RecordDecodedFrame();
-        if (!audioFrames.Writer.TryWrite(frame))
-        {
-            if (audioFrames.Reader.TryRead(out BluetoothPcm16Frame? dropped) &&
-                sessionMonitors.TryGetValue(
-                    dropped.SessionId,
-                    out BluetoothSessionMonitor? droppedMonitor))
-            {
-                droppedMonitor.RecordQueueDrop();
-                droppedMonitor.RecordDequeued();
-            }
-
-            if (!audioFrames.Writer.TryWrite(frame))
-            {
-                monitor.RecordQueueDrop();
-                return;
-            }
-        }
-
-        monitor.RecordQueued();
+        audioFrames.Enqueue(frame, monitor);
     }
 
     private static bool IsSupported(AudioCodec codec, int channelCount) =>
@@ -771,7 +746,7 @@ public sealed class BluetoothRfcommProbeHost : IAsyncDisposable
         }
         try { await Task.WhenAll(handlers.Values).ConfigureAwait(false); }
         catch (Exception) when (lifetime.IsCancellationRequested) { }
-        audioFrames.Writer.TryComplete();
+        audioFrames.Complete();
         sessionMonitors.Clear();
         startGate.Dispose();
         lifetime.Dispose();
@@ -794,33 +769,39 @@ internal sealed class BluetoothSessionMonitor(
 
     public void RecordEncodedFrame(ulong timestamp)
     {
-        Interlocked.Increment(ref encodedFrames);
-        timestampTracker.Observe(timestamp, Stopwatch.GetTimestamp());
+        long arrival = Stopwatch.GetTimestamp();
+        lock (timestampTracker)
+        {
+            encodedFrames++;
+            timestampTracker.Observe(timestamp, arrival);
+        }
     }
 
     public void RecordDecodedFrame() => Interlocked.Increment(ref decodedFrames);
     public void RecordQueueDrop() => Interlocked.Increment(ref queueDrops);
     public void RecordDecodeFailure() => Interlocked.Increment(ref decodeFailures);
-    public void RecordQueued() => Interlocked.Increment(ref queueDepth);
-    public void RecordDequeued()
+    public void SetQueueDepth(int depth) => Volatile.Write(ref queueDepth, depth);
+
+    public BluetoothAudioSessionStatistics GetStatistics()
     {
-        if (Interlocked.Decrement(ref queueDepth) < 0)
+        lock (timestampTracker)
         {
-            Interlocked.Exchange(ref queueDepth, 0);
+            return new BluetoothAudioSessionStatistics(
+                sessionId,
+                codec,
+                channelCount,
+                encodedFrames,
+                Interlocked.Read(ref decodedFrames),
+                timestampTracker.TimestampGaps,
+                Interlocked.Read(ref queueDrops),
+                Interlocked.Read(ref decodeFailures),
+                Volatile.Read(ref queueDepth),
+                timestampTracker.EstimatedJitterMilliseconds,
+                timestampTracker.LastArrivalIntervalMilliseconds,
+                timestampTracker.MaximumArrivalIntervalMilliseconds,
+                timestampTracker.LateArrivals);
         }
     }
-
-    public BluetoothAudioSessionStatistics GetStatistics() => new(
-        sessionId,
-        codec,
-        channelCount,
-        Interlocked.Read(ref encodedFrames),
-        Interlocked.Read(ref decodedFrames),
-        timestampTracker.TimestampGaps,
-        Interlocked.Read(ref queueDrops),
-        Interlocked.Read(ref decodeFailures),
-        Math.Max(0, Volatile.Read(ref queueDepth)),
-        timestampTracker.EstimatedJitterMilliseconds);
 }
 
 internal sealed record BluetoothServerConnection(BluetoothClient Client, Stream Stream);

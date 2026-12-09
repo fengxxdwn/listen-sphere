@@ -728,7 +728,8 @@ public sealed class RemoteChannelItemViewModel : INotifyPropertyChanged
             "拖动卡片可将此音源同时输出到其他播放设备\n" +
             $"最近 {qualityTrend.Count} 秒：丢帧 {trendDropped} · " +
             $"时间戳缺口 {trendGaps} · 削波 {trendClipped} 帧 · " +
-            $"平均抖动 {trendJitter:F1} ms · 当前队列 {statistics.QueueDepth}/64";
+            $"平均抖动 {trendJitter:F1} ms · 当前队列 " +
+            $"{statistics.QueueDepth}/{BluetoothRfcommProbeHost.AudioQueueCapacityPerSession}";
         bool alertStarted = newQualityLevel > networkQualityLevel && newQualityLevel > 0;
         networkQualityLevel = newQualityLevel;
         return alertStarted;

@@ -1417,19 +1417,36 @@ public sealed class ControllerNetworkRuntime :
 
             foreach (BluetoothAudioSessionStatistics session in snapshot.BluetoothSessions)
             {
-                if (channelsBySession.TryGetValue(
+                bool qualityWarning = channelsBySession.TryGetValue(
                         session.SessionId,
                         out RemoteChannelItemViewModel? channel) &&
-                    channel.UpdateBluetoothQuality(session))
+                    channel.UpdateBluetoothQuality(session);
+                if (qualityWarning || snapshot.Revision % 5 == 0)
                 {
+                    RemoteMixerStreamStatistics stream = snapshot.BluetoothMixerStreams.GetValueOrDefault(session.SessionId);
                     diagnostics.Record(
-                        DiagnosticSeverity.Warning,
-                        "audio.bluetooth.quality-warning",
+                        qualityWarning ? DiagnosticSeverity.Warning : DiagnosticSeverity.Information,
+                        qualityWarning ? "audio.bluetooth.quality-warning" : "audio.bluetooth.playout-sample",
                         new Dictionary<string, object?>
                         {
+                            ["sessionId"] = session.SessionId,
                             ["codec"] = session.Codec.ToString(),
                             ["channels"] = session.ChannelCount,
+                            ["encodedFrames"] = session.EncodedFrames,
                             ["queueDepth"] = session.QueueDepth,
+                            ["queueDrops"] = session.QueueDrops,
+                            ["timestampGaps"] = session.TimestampGaps,
+                            ["decodeFailures"] = session.DecodeFailures,
+                            ["lastArrivalMs"] = Math.Round(session.LastArrivalIntervalMilliseconds, 1),
+                            ["maxArrivalMs"] = Math.Round(session.MaximumArrivalIntervalMilliseconds, 1),
+                            ["lateArrivals"] = session.LateArrivals,
+                            ["mixerUnderflows"] = stream.Underflows,
+                            ["mixerConcealedFrames"] = stream.ConcealedFrames,
+                            ["mixerTrimmedFrames"] = stream.TrimmedFrames,
+                            ["mixerTargetMs"] = stream.TargetStartupFrames * RemoteAudioCoordinator.FrameDurationMilliseconds,
+                            ["mixerBufferedMs"] = stream.BufferedFrames * RemoteAudioCoordinator.FrameDurationMilliseconds,
+                            ["outputBufferedMs"] = snapshot.Playback.BufferedMilliseconds,
+                            ["outputUnderflows"] = snapshot.Playback.BufferUnderruns,
                             ["jitterMs"] = Math.Round(
                                 session.EstimatedJitterMilliseconds,
                                 1)
@@ -2131,11 +2148,13 @@ public sealed class ControllerNetworkRuntime :
 
     private void RegisterRemoteAudioSession(
         Guid sessionId,
-        RemoteChannelItemViewModel channel,
-        int preferredStartupFrames = 6)
+        RemoteChannelItemViewModel channel)
     {
         channelsBySession[sessionId] = channel;
-        remoteAudioCoordinator.RegisterSession(sessionId, preferredStartupFrames);
+        if (channel.Transport == RemoteTransportMode.Bluetooth)
+            remoteAudioCoordinator.RegisterBluetoothSession(sessionId);
+        else
+            remoteAudioCoordinator.RegisterSession(sessionId);
     }
 
     private void RemoveRemoteAudioSession(Guid sessionId)
@@ -2174,8 +2193,9 @@ public sealed class ControllerNetworkRuntime :
                 : "RFCOMM 音频服务已开启";
             RemoteChannelItemViewModel? channel = RemoteChannels.FirstOrDefault(
                 item => item.ChannelId == args.Device.DeviceId);
-            if (channel is null && args.State == DeviceConnectionState.Offline)
+            if (args.State == DeviceConnectionState.Offline && channel?.SessionId != args.SessionId)
             {
+                RemoveRemoteAudioSession(args.SessionId);
                 return;
             }
 
@@ -2191,7 +2211,7 @@ public sealed class ControllerNetworkRuntime :
             if (args.State == DeviceConnectionState.Streaming)
             {
                 channel.SessionId = args.SessionId;
-                RegisterRemoteAudioSession(args.SessionId, channel, preferredStartupFrames: 18);
+                RegisterRemoteAudioSession(args.SessionId, channel);
                 remoteDeviceCoordinator.CompletePairingCodeIfConsumed(
                     "蓝牙设备已建立身份信任；后续可直接重连。");
                 await remoteDeviceCoordinator.RefreshTrustedDevicesAsync();
@@ -2254,7 +2274,7 @@ public sealed class ControllerNetworkRuntime :
             if (args.State == DeviceConnectionState.Streaming)
             {
                 channel.SessionId = args.SessionId;
-                RegisterRemoteAudioSession(args.SessionId, channel, preferredStartupFrames: 6);
+                RegisterRemoteAudioSession(args.SessionId, channel);
                 remoteDeviceCoordinator.CompletePairingCodeIfConsumed(
                     "有线设备已建立身份信任；后续插线可直接重连。");
                 await remoteDeviceCoordinator.RefreshTrustedDevicesAsync();

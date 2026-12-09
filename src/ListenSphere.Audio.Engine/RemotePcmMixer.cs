@@ -11,6 +11,9 @@ public sealed record RemoteMixerStatistics(
     int ActiveStreams,
     int BufferedFrames);
 
+public readonly record struct RemoteMixerStreamStatistics(
+    int TargetStartupFrames, int BufferedFrames, long Underflows, long ConcealedFrames = 0, long TrimmedFrames = 0);
+
 /// <summary>
 /// Aligns independent remote streams to a fixed playback clock and mixes Float32 PCM.
 /// </summary>
@@ -45,7 +48,22 @@ public sealed class RemotePcmMixer(
         }
     }
 
-    public void RegisterStream(Guid sessionId, int? preferredStartupFrames = null)
+    public RemoteMixerStreamStatistics GetStreamStatistics(Guid sessionId)
+    {
+        lock (gate)
+        {
+            return streams.TryGetValue(sessionId, out StreamBuffer? stream)
+                ? new RemoteMixerStreamStatistics(
+                    stream.Adaptive?.TargetStartupFrames ?? stream.StartupFrames,
+                    stream.Adaptive?.BufferedFrames ?? stream.Frames.Count,
+                    stream.Underflows,
+                    stream.Adaptive?.ConcealedFrames ?? 0,
+                    stream.Adaptive?.TrimmedFrames ?? 0)
+                : default;
+        }
+    }
+
+    public void RegisterStream(Guid sessionId, int? preferredStartupFrames = null, int? maximumAdaptiveStartupFrames = null)
     {
         ArgumentOutOfRangeException.ThrowIfEqual(sessionId, Guid.Empty);
         int requestedStartup = Math.Clamp(
@@ -68,7 +86,8 @@ public sealed class RemotePcmMixer(
                 return;
             }
 
-            streams.Add(sessionId, new StreamBuffer(requestedStartup));
+            int adaptiveLimit = Math.Clamp(maximumAdaptiveStartupFrames ?? requestedStartup, requestedStartup, maximumFrames);
+            streams.Add(sessionId, new StreamBuffer(requestedStartup, adaptiveLimit));
         }
     }
 
@@ -97,13 +116,14 @@ public sealed class RemotePcmMixer(
         {
             if (!streams.TryGetValue(sessionId, out StreamBuffer? stream))
             {
-                stream = new StreamBuffer(startupFrames);
+                stream = new StreamBuffer(startupFrames, startupFrames);
                 streams.Add(sessionId, stream);
             }
 
             if (timestamp.HasValue)
             {
-                stream.Adaptive ??= new AdaptivePcmStreamBuffer(frameBytes, stream.StartupFrames, maximumFrames, clock);
+                stream.Adaptive ??= new AdaptivePcmStreamBuffer(frameBytes, stream.StartupFrames,
+                    maximumFrames, clock, stream.MaximumAdaptiveStartupFrames);
                 streamOverflows += stream.Adaptive.Enqueue(pcm, timestamp.Value);
                 return;
             }
@@ -139,12 +159,13 @@ public sealed class RemotePcmMixer(
                 byte[]? frame;
                 if (stream.Adaptive is { } adaptive)
                 {
-                    bool wasStarted = adaptive.Started;
-                    if (!adaptive.TryRead())
+                    bool hasAudio = adaptive.TryRead(out bool underflow);
+                    if (underflow)
                     {
-                        if (wasStarted) streamUnderflows++;
-                        continue;
+                        streamUnderflows++;
+                        stream.Underflows++;
                     }
+                    if (!hasAudio) continue;
                     frame = adaptive.Output;
                 }
                 else
@@ -153,6 +174,7 @@ public sealed class RemotePcmMixer(
                     if (!stream.Frames.TryDequeue(out frame))
                     {
                         streamUnderflows++;
+                        stream.Underflows++;
                         stream.Started = false;
                         continue;
                     }
@@ -196,11 +218,13 @@ public sealed class RemotePcmMixer(
         }
     }
 
-    private sealed class StreamBuffer(int startupFrames)
+    private sealed class StreamBuffer(int startupFrames, int maximumAdaptiveStartupFrames)
     {
         public Queue<byte[]> Frames { get; } = [];
         public AdaptivePcmStreamBuffer? Adaptive { get; set; }
         public int StartupFrames { get; set; } = startupFrames;
+        public int MaximumAdaptiveStartupFrames { get; } = maximumAdaptiveStartupFrames;
+        public long Underflows { get; set; }
         public bool Started { get; set; }
     }
 }

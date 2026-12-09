@@ -34,7 +34,6 @@ internal suspend fun TransportSession.runBluetoothStream(intent: Intent, kind: C
     )
     val identity = AndroidIdentityStore(applicationContext).loadOrCreate()
     val trustStore = TrustedControllerStore(applicationContext)
-    val capture = captureCoordinator.create(kind, intent)
     val selectedCodec = BluetoothStreamCodec.valueOf(
         intent.getStringExtra(EXTRA_BLUETOOTH_CODEC) ?: BluetoothStreamCodec.IMA_ADPCM.name,
     )
@@ -44,7 +43,6 @@ internal suspend fun TransportSession.runBluetoothStream(intent: Intent, kind: C
     var pairingCode = intent.getStringExtra(EXTRA_PAIRING_CODE).orEmpty()
     var retryIndex = 0
     try {
-        capture.start()
         while (true) {
             var session: BluetoothAudioSession? = null
             try {
@@ -64,16 +62,19 @@ internal suspend fun TransportSession.runBluetoothStream(intent: Intent, kind: C
                 )
                 pairingCode = ""
                 retryIndex = 0
-                mutableStatus.value = StreamStatus(
-                    phase = StreamPhase.STREAMING,
-                    title = "正在通过蓝牙发送到 ${session.controllerName}",
-                    detail = "${sourceLabel(kind)} · ${session.codec.displayName} " +
-                        "${session.channelMode.displayName} · 48 kHz",
-                    transportMode = TransportMode.BLUETOOTH,
-                    targetName = session.controllerName,
-                )
-                updateNotification("蓝牙发送：${sourceLabel(kind)}")
-                streamBluetooth(capture, session)
+                captureCoordinator.create(kind, intent).use { capture ->
+                    capture.start()
+                    mutableStatus.value = StreamStatus(
+                        phase = StreamPhase.STREAMING,
+                        title = "正在通过蓝牙发送到 ${session.controllerName}",
+                        detail = "${sourceLabel(kind)} · ${session.codec.displayName} " +
+                            "${session.channelMode.displayName} · 48 kHz",
+                        transportMode = TransportMode.BLUETOOTH,
+                        targetName = session.controllerName,
+                    )
+                    updateNotification("蓝牙发送：${sourceLabel(kind)}")
+                    streamBluetooth(capture, session)
+                }
             } catch (error: Throwable) {
                 // An explicit stop closes RFCOMM and may surface as IOException. Observe the
                 // cancelled stream job first so the UI cannot be left in a false reconnect
@@ -127,7 +128,6 @@ internal suspend fun TransportSession.runBluetoothStream(intent: Intent, kind: C
             }
         }
     } finally {
-        capture.close()
         captureCoordinator.close()
     }
 }

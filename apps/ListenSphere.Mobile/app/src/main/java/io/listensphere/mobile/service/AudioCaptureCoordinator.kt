@@ -42,7 +42,7 @@ internal class AudioCaptureCoordinator(
                 intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
             } ?: error("缺少系统音频捕获授权。")
             val manager = context.getSystemService(MediaProjectionManager::class.java)
-            projection = manager.getMediaProjection(resultCode, data).apply {
+            val activeProjection = projection ?: manager.getMediaProjection(resultCode, data).apply {
                 registerCallback(
                     object : MediaProjection.Callback() {
                         override fun onStop() {
@@ -51,8 +51,8 @@ internal class AudioCaptureCoordinator(
                     }.also { callback = it },
                     Handler(Looper.getMainLooper()),
                 )
-            }
-            PlaybackAudioCapture(requireNotNull(projection))
+            }.also { projection = it }
+            PlaybackAudioCapture(activeProjection)
         }
     }
 

@@ -46,7 +46,7 @@ class BluetoothAudioSession private constructor(
     val codec: BluetoothStreamCodec,
     val channelMode: BluetoothChannelMode,
 ) : AutoCloseable {
-    private var bufferedFrames = 0
+    private val packetBuffer = ByteArray(16 + MAX_ENCODED_FRAME_BYTES)
     companion object {
         private val AUDIO_MAGIC = byteArrayOf('L'.code.toByte(), 'S'.code.toByte(), 'A'.code.toByte(), 'F'.code.toByte())
         const val FRAME_SAMPLES = 480
@@ -224,20 +224,13 @@ class BluetoothAudioSession private constructor(
             else -> error("${codec.displayName} 尚未接入 RFCOMM 音频发送。")
         }
         require(encodedAudio.size == validSize && encodedAudio.size in 1..MAX_ENCODED_FRAME_BYTES)
-        val packetBuffer = ByteArray(16 + encodedAudio.size)
+        val packetLength = 16 + encodedAudio.size
         AUDIO_MAGIC.copyInto(packetBuffer, destinationOffset = 0)
         writeIntBigEndian(packetBuffer, 4, encodedAudio.size)
         writeLongBigEndian(packetBuffer, 8, timestamp)
         encodedAudio.copyInto(packetBuffer, destinationOffset = 16)
-        output.write(packetBuffer)
-
-        // PCM16 is bandwidth-heavy.  Flush two 10 ms frames together to reduce
-        // Bluetooth/JNI write overhead while keeping added latency bounded to 20 ms.
-        val flushFrames = if (codec == BluetoothStreamCodec.PCM16) 2 else 1
-        if (++bufferedFrames >= flushFrames) {
-            output.flush()
-            bufferedFrames = 0
-        }
+        output.write(packetBuffer, 0, packetLength)
+        output.flush()
     }
 
     fun awaitControllerDisconnect(): Nothing {
@@ -245,7 +238,7 @@ class BluetoothAudioSession private constructor(
     }
 
     override fun close() {
-        runCatching { output.flush() }
+        // Flush can block behind the same congested socket the caller needs to close.
         runCatching { socket.close() }
     }
 

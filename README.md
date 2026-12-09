@@ -2,7 +2,7 @@
 
 聆界（ListenSphere）是一款面向多电脑、多设备用户的局域网音频中枢。
 
-当前产品版本：`0.7.0-beta.3`（Beta）。
+当前产品版本：`0.7.0-beta.4`（Beta）。
 
 当前仓库已完成：
 
@@ -53,9 +53,9 @@ Android 10（API 29）或更高版本才支持本项目使用的 AudioPlaybackCa
 
 当前自动门禁统计：
 
-- .NET tests：215/215。
-- Android test files：17。
-- Android unit tests：36/36。
+- .NET tests：248/248。
+- Android test files：18。
+- Android unit tests：40/40（Debug 和 Release 各 40 项）。
 
 ## 下载
 

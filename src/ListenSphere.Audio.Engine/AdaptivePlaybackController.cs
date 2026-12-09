@@ -12,6 +12,7 @@ public sealed class AdaptivePlaybackController(
 {
     private readonly IRemoteClockEstimator estimator = clockEstimator ?? new RemoteClockEstimator();
     private double filteredError, correctionPpm;
+    internal void SetTargetMilliseconds(int value) => targetMilliseconds = value;
     public double EstimatedDriftPpm => estimator.EstimatedDriftPpm;
     public long ClockDiscontinuities => estimator.Discontinuities;
 

@@ -7,10 +7,15 @@ import java.io.Closeable
 
 /** Encodes 48 kHz PCM16 into one ADTS-wrapped AAC-LC access unit per 1024 samples. */
 class AacLcEncoder(private val channelCount: Int) : Closeable {
+    internal data class EncodedUnit(val payload: ByteArray, val timestamp: Long, val capturedAtNanos: Long)
+
+    private data class CaptureStamp(val timestamp: Long, val capturedAtNanos: Long)
+
     private val codec = MediaCodec.createEncoderByType(MIME_TYPE)
     private val accumulator = ByteArray(SAMPLES_PER_ACCESS_UNIT * channelCount * 2)
     private var accumulatedBytes = 0
     private var presentationSamples = 0L
+    private val pendingStamps = ArrayDeque<CaptureStamp>()
 
     init {
         require(channelCount in 1..2)
@@ -26,10 +31,10 @@ class AacLcEncoder(private val channelCount: Int) : Closeable {
     /**
      * Adds an interleaved PCM16 chunk. A 480-sample capture chunk produces zero or one AAC unit.
      */
-    fun offer(pcm: ByteArray): ByteArray? {
+    internal fun offer(pcm: ByteArray, capturedAtNanos: Long): EncodedUnit? {
         require(pcm.size % (channelCount * 2) == 0)
         var sourceOffset = 0
-        var encoded: ByteArray? = null
+        var encoded: EncodedUnit? = null
         while (sourceOffset < pcm.size) {
             val copied = minOf(accumulator.size - accumulatedBytes, pcm.size - sourceOffset)
             pcm.copyInto(accumulator, accumulatedBytes, sourceOffset, sourceOffset + copied)
@@ -37,19 +42,21 @@ class AacLcEncoder(private val channelCount: Int) : Closeable {
             sourceOffset += copied
             if (accumulatedBytes == accumulator.size) {
                 check(encoded == null) { "单次采集块包含了多个 AAC 访问单元。" }
-                encoded = encodeAccessUnit(accumulator)
+                encoded = encodeAccessUnit(accumulator, capturedAtNanos)
                 accumulatedBytes = 0
             }
         }
         return encoded
     }
 
-    private fun encodeAccessUnit(pcm: ByteArray): ByteArray? {
+    private fun encodeAccessUnit(pcm: ByteArray, capturedAtNanos: Long): EncodedUnit? {
         val inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
         check(inputIndex >= 0) { "AAC 编码器没有可用输入缓冲区。" }
         val input = requireNotNull(codec.getInputBuffer(inputIndex)).apply { clear() }
         input.put(pcm)
         val presentationUs = presentationSamples * 1_000_000L / SAMPLE_RATE
+        check(pendingStamps.size < 32) { "AAC 编码器未及时输出音频。" }
+        pendingStamps.addLast(CaptureStamp(presentationSamples, capturedAtNanos))
         presentationSamples += SAMPLES_PER_ACCESS_UNIT
         codec.queueInputBuffer(inputIndex, 0, pcm.size, presentationUs, 0)
 
@@ -68,7 +75,8 @@ class AacLcEncoder(private val channelCount: Int) : Closeable {
                         val packet = ByteArray(ADTS_HEADER_BYTES + info.size)
                         writeAdtsHeader(packet, packet.size, channelCount)
                         output.get(packet, ADTS_HEADER_BYTES, info.size)
-                        return packet
+                        val stamp = pendingStamps.removeFirst()
+                        return EncodedUnit(packet, stamp.timestamp, stamp.capturedAtNanos)
                     } finally {
                         codec.releaseOutputBuffer(outputIndex, false)
                     }

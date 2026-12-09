@@ -10,6 +10,7 @@ import android.media.projection.MediaProjection
 interface FloatAudioCapture : AutoCloseable {
     val formatLabel: String
     fun start()
+    fun stop()
     fun readStereoFrame(destination: FloatArray): Float
 }
 
@@ -32,6 +33,8 @@ class MicrophoneAudioCapture : FloatAudioCapture {
 
     override fun start() = recorder.startRecording()
 
+    override fun stop() { runCatching { recorder.stop() } }
+
     override fun readStereoFrame(destination: FloatArray): Float {
         require(destination.size >= 960)
         if (usesFloat) readFully(recorder, floatMono, 480) else readFully(recorder, shortMono, 480)
@@ -50,7 +53,7 @@ class MicrophoneAudioCapture : FloatAudioCapture {
     }
 
     override fun close() {
-        runCatching { recorder.stop() }
+        stop()
         recorder.release()
     }
 }
@@ -82,6 +85,8 @@ class PlaybackAudioCapture(mediaProjection: MediaProjection) : FloatAudioCapture
 
     override fun start() = recorder.startRecording()
 
+    override fun stop() { runCatching { recorder.stop() } }
+
     override fun readStereoFrame(destination: FloatArray): Float {
         require(destination.size >= 960)
         if (usesFloat) readFully(recorder, floatStereo, 960) else readFully(recorder, shortStereo, 960)
@@ -99,7 +104,7 @@ class PlaybackAudioCapture(mediaProjection: MediaProjection) : FloatAudioCapture
     }
 
     override fun close() {
-        runCatching { recorder.stop() }
+        stop()
         recorder.release()
     }
 }

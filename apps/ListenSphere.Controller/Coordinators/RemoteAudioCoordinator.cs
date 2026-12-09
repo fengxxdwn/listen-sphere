@@ -33,6 +33,7 @@ internal sealed record RemoteAudioSnapshot(
     MasterLimiterStatistics Limiter,
     IReadOnlyList<UdpAudioSessionStatistics> NetworkSessions,
     IReadOnlyList<BluetoothAudioSessionStatistics> BluetoothSessions,
+    IReadOnlyDictionary<Guid, RemoteMixerStreamStatistics> BluetoothMixerStreams,
     string Status,
     string ErrorText,
     long Revision);
@@ -155,6 +156,9 @@ internal sealed class ControllerRemoteAudioRuntime(
 
 internal sealed class RemoteAudioCoordinator : IAsyncDisposable
 {
+    internal const int FrameDurationMilliseconds = 10;
+    private const int BluetoothStartupFrames = 12;
+    private const int BluetoothMaximumStartupFrames = 18;
     private const int FloatStereoFrameBytes = 3_840;
     private const int SamplesPerChannel = 480;
     private readonly IRemoteAudioRuntime runtime;
@@ -207,6 +211,9 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
     public void RegisterSession(Guid sessionId, int preferredStartupFrames = 6) =>
         mixer.RegisterStream(sessionId, preferredStartupFrames);
 
+    public void RegisterBluetoothSession(Guid sessionId) =>
+        mixer.RegisterStream(sessionId, BluetoothStartupFrames, BluetoothMaximumStartupFrames);
+
     public void RemoveSession(Guid sessionId)
     {
         mixer.RemoveStream(sessionId);
@@ -224,7 +231,6 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
                     frame.SessionId,
                     frame.Pcm,
                     frame.Timestamp,
-                    preferredStartupFrames: 6,
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -253,8 +259,8 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
                     frame.SessionId,
                     pcm,
                     frame.Timestamp,
-                    preferredStartupFrames: 18,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    isBluetooth: true).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -281,7 +287,6 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
                     frame.SessionId,
                     pcm,
                     frame.Timestamp,
-                    preferredStartupFrames: 6,
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -298,8 +303,8 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
         Guid sessionId,
         byte[] pcm,
         ulong timestamp,
-        int preferredStartupFrames,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool isBluetooth = false)
     {
         RemoteAudioFrameResult result = await processor.ProcessAsync(
             sessionId,
@@ -308,7 +313,8 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
             cancellationToken).ConfigureAwait(false);
         if (result.RouteToMainMixer)
         {
-            mixer.RegisterStream(sessionId, preferredStartupFrames);
+            if (isBluetooth) RegisterBluetoothSession(sessionId);
+            else RegisterSession(sessionId);
             mixer.Enqueue(sessionId, pcm, timestamp);
         }
 
@@ -342,10 +348,11 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
         var mixedPcm = new byte[FloatStereoFrameBytes];
         ulong timestamp = 0;
         long ticks = 0;
-        var scheduler = new PlayoutFrameScheduler(new StopwatchPlayoutClock(), TimeSpan.FromMilliseconds(10));
+        TimeSpan frameDuration = TimeSpan.FromMilliseconds(FrameDurationMilliseconds);
+        var scheduler = new PlayoutFrameScheduler(new StopwatchPlayoutClock(), frameDuration);
         try
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
+            using var timer = new PeriodicTimer(frameDuration);
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
                 int due = scheduler.TakeDueFrames();
@@ -391,6 +398,8 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
             runtime.NetworkSessionStatistics.ToArray();
         BluetoothAudioSessionStatistics[] bluetoothSessions =
             runtime.BluetoothSessionStatistics.ToArray();
+        var bluetoothMixerStreams = bluetoothSessions.ToDictionary(
+            session => session.SessionId, session => mixer.GetStreamStatistics(session.SessionId));
         runtime.UpdateDiagnosticSnapshot(
             network,
             playback,
@@ -418,6 +427,7 @@ internal sealed class RemoteAudioCoordinator : IAsyncDisposable
                 limiterStatistics,
                 networkSessions,
                 bluetoothSessions,
+                bluetoothMixerStreams,
                 status,
                 errorText,
                 Interlocked.Increment(ref revision)));
